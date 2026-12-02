@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Jibu</string>
+    <string name="live_service_desc">Lets Jibu read new TikTok Live comments aloud. It only looks at the TikTok screen and never changes anything.</string>
+</resources>

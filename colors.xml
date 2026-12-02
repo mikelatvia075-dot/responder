@@ -1,0 +1,13 @@
+<resources>
+    <color name="ic_launcher_background">#25D366</color>
+    <color name="white">#FFFFFF</color>
+    <color name="wa_primary">#128C7E</color>
+    <color name="wa_dark">#075E54</color>
+    <color name="wa_green">#25D366</color>
+    <color name="wa_primary_light">#D5F3EC</color>
+    <color name="wa_bg">#EEF2F1</color>
+    <color name="wa_text">#1F2D2B</color>
+    <color name="wa_muted">#667A76</color>
+    <color name="ok">#1B8F4A</color>
+    <color name="bad">#D93025</color>
+</resources>
