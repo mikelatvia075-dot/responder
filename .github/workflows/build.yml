@@ -1,0 +1,116 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Arrange files if they were uploaded flat
+        run: |
+          if [ -f AndroidManifest.xml ] && [ ! -d app/src ]; then
+            J=app/src/main/java/com/mike/waautoreply
+            R=app/src/main/res
+            mkdir -p $J $R/layout $R/values $R/drawable $R/mipmap-anydpi-v26
+            mv AndroidManifest.xml app/src/main/
+            mv *.kt $J/
+            mv activity_main.xml $R/layout/
+            mv colors.xml strings.xml themes.xml $R/values/
+            mv ic_launcher_foreground.xml ic_launcher_bg.xml header_bg.xml pill_bg.xml $R/drawable/
+            mv ic_launcher.xml ic_launcher_round.xml $R/mipmap-anydpi-v26/
+          fi
+          if [ ! -f app/build.gradle.kts ]; then
+            cat > app/build.gradle.kts <<'GRADLE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.mike.waautoreply"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.mike.waautoreply"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 10
+                  versionName = "10.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+          }
+          GRADLE
+          fi
+
+      - name: Make sure the accessibility resources exist
+        run: |
+          mkdir -p app/src/main/res/xml app/src/main/res/values
+          if [ ! -f app/src/main/res/xml/live_comment_service.xml ]; then
+            cat > app/src/main/res/xml/live_comment_service.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowContentChanged|typeViewScrolled|typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagIncludeNotImportantViews|flagReportViewIds|flagRetrieveInteractiveWindows"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/live_service_desc"
+              android:notificationTimeout="300" />
+          XML
+          fi
+          if ! grep -q live_service_desc app/src/main/res/values/strings.xml 2>/dev/null; then
+            cat > app/src/main/res/values/strings.xml <<'XML'
+          <resources>
+              <string name="app_name">Jibu</string>
+              <string name="live_service_desc">Lets Jibu read new TikTok Live comments aloud. It only looks at the TikTok screen and never changes anything.</string>
+          </resources>
+          XML
+          fi
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk Jibu.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jibu-apk
+          path: Jibu.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Jibu v${{ github.run_number }}
+          files: Jibu.apk
