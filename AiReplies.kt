@@ -30,7 +30,7 @@ object AiReplies {
     fun hasKey(prefs: Prefs) = keyOf(prefs).isNotEmpty()
 
     // tried in this order; the next one is used if a model is not accepted or its limit is reached
-    private val models = listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
+    private val models = listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-20b", "openai/gpt-oss-120b")
 
     @Volatile
     var lastError: String = ""
@@ -149,58 +149,112 @@ object AiReplies {
         return answer
     }
 
+    private const val BASE = "https://api.groq.com/openai/v1"
+
+    /** Reads Groq's own explanation of an error (for example "model does not exist or no access"). */
+    private fun errorText(conn: HttpURLConnection): String {
+        return try {
+            val raw = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            JSONObject(raw).optJSONObject("error")?.optString("message").orEmpty().take(140)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    /** Asks Groq which chat models this key may use, so a renamed or retired model never blocks replies. */
+    private fun availableModels(apiKey: String): List<String> {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = URL("$BASE/models").openConnection() as HttpURLConnection
+            conn.connectTimeout = 8000
+            conn.readTimeout = 15000
+            conn.setRequestProperty("Authorization", "Bearer $apiKey")
+            conn.setRequestProperty("User-Agent", "Jibu/1.0")
+            if (conn.responseCode != 200) return emptyList()
+            val data = JSONObject(conn.inputStream.bufferedReader().use { it.readText() }).getJSONArray("data")
+            val skip = listOf("whisper", "tts", "orpheus", "guard", "safeguard", "playai", "embed", "distil-whisper")
+            val out = ArrayList<String>()
+            for (i in 0 until data.length()) {
+                val o = data.getJSONObject(i)
+                val id = o.optString("id")
+                if (id.isEmpty() || !o.optBoolean("active", true)) continue
+                if (skip.any { id.contains(it, ignoreCase = true) }) continue
+                out.add(id)
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     /** One call to the Groq API. Returns null on any failure (the reason is kept in [lastError]). */
     private fun ask(apiKey: String, system: String, messages: JSONArray): String? {
         val all = JSONArray().put(JSONObject().put("role", "system").put("content", system))
         for (i in 0 until messages.length()) all.put(messages.getJSONObject(i))
-        for (model in models) {
-            var conn: HttpURLConnection? = null
-            try {
-                val body = JSONObject()
-                    .put("model", model)
-                    .put("max_tokens", 300)
-                    .put("temperature", 0.9)
-                    .put("messages", all)
-                conn = URL("https://api.groq.com/openai/v1/chat/completions").openConnection() as HttpURLConnection
-                conn.requestMethod = "POST"
-                conn.connectTimeout = 8000
-                conn.readTimeout = 20000
-                conn.doOutput = true
-                conn.setRequestProperty("Authorization", "Bearer $apiKey")
-                conn.setRequestProperty("Content-Type", "application/json")
-                conn.setRequestProperty("User-Agent", "Jibu/1.0")
-                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
 
-                val code = conn.responseCode
-                if (code == 404 || code == 400 || code == 429) {
-                    // model not accepted, or this model's free limit is used up: try the next model
-                    lastError = if (code == 429) "free limit reached for $model (HTTP 429)"
-                    else "model $model not accepted (HTTP $code)"
-                    continue
-                }
-                if (code != 200) {
-                    lastError = when (code) {
-                        401, 403 -> "key not accepted (HTTP $code)"
-                        else -> "HTTP $code"
-                    }
-                    return null
-                }
-                val text = conn.inputStream.bufferedReader().use { it.readText() }
-                val answer = JSONObject(text).getJSONArray("choices").getJSONObject(0)
-                    .getJSONObject("message").optString("content").trim()
-                if (answer.isEmpty()) {
-                    lastError = "empty answer"
-                    return null
-                }
-                return answer
-            } catch (e: Exception) {
-                lastError = "no internet or slow connection"
-                return null
-            } finally {
+        var candidates: List<String> = models
+        for (pass in 0..1) {
+            for (model in candidates) {
+                var conn: HttpURLConnection? = null
                 try {
-                    conn?.disconnect()
-                } catch (_: Exception) {
+                    val body = JSONObject()
+                        .put("model", model)
+                        .put("max_tokens", 300)
+                        .put("temperature", 0.9)
+                        .put("messages", all)
+                    conn = URL("$BASE/chat/completions").openConnection() as HttpURLConnection
+                    conn.requestMethod = "POST"
+                    conn.connectTimeout = 8000
+                    conn.readTimeout = 20000
+                    conn.doOutput = true
+                    conn.setRequestProperty("Authorization", "Bearer $apiKey")
+                    conn.setRequestProperty("Content-Type", "application/json")
+                    conn.setRequestProperty("User-Agent", "Jibu/1.0")
+                    conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+
+                    val code = conn.responseCode
+                    if (code == 404 || code == 400 || code == 429) {
+                        // model not accepted, or its free limit is used up: try the next model
+                        val why = errorText(conn)
+                        lastError = (if (code == 429) "free limit reached for $model (HTTP 429)"
+                        else "model $model not accepted (HTTP $code)") + if (why.isNotEmpty()) ": $why" else ""
+                        continue
+                    }
+                    if (code != 200) {
+                        val why = errorText(conn)
+                        lastError = when (code) {
+                            401, 403 -> "key not accepted (HTTP $code)"
+                            else -> "HTTP $code"
+                        } + if (why.isNotEmpty()) ": $why" else ""
+                        return null
+                    }
+                    val text = conn.inputStream.bufferedReader().use { it.readText() }
+                    val answer = JSONObject(text).getJSONArray("choices").getJSONObject(0)
+                        .getJSONObject("message").optString("content").trim()
+                    if (answer.isEmpty()) {
+                        lastError = "empty answer"
+                        return null
+                    }
+                    return answer
+                } catch (e: Exception) {
+                    lastError = "no internet or slow connection"
+                    return null
+                } finally {
+                    try {
+                        conn?.disconnect()
+                    } catch (_: Exception) {
+                    }
                 }
+            }
+            // none of the built-in models worked: use whatever chat models this key can actually use
+            if (pass == 0) {
+                candidates = availableModels(apiKey).filter { it !in models }.take(4)
+                if (candidates.isEmpty()) break
             }
         }
         return null
